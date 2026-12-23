@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Validate HTML structure, local links and CSS
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          from html.parser import HTMLParser
+
+          ROOT = os.getcwd()
+          VOID = {"area","base","br","col","embed","hr","img","input","link","meta","source","track","wbr"}
+          errors = []
+
+          class P(HTMLParser):
+              def __init__(self, path):
+                  super().__init__(convert_charrefs=True)
+                  self.path, self.stack, self.refs, self.ids = path, [], [], set()
+              def _attrs(self, tag, attrs):
+                  a = dict(attrs)
+                  if a.get("id"): self.ids.add(a["id"])
+                  if tag == "a" and a.get("name"): self.ids.add(a["name"])
+                  for k in ("src", "href"):
+                      if a.get(k): self.refs.append(a[k])
+              def handle_starttag(self, tag, attrs):
+                  self._attrs(tag, attrs)
+                  if tag not in VOID: self.stack.append(tag)
+              def handle_startendtag(self, tag, attrs):
+                  self._attrs(tag, attrs)
+              def handle_endtag(self, tag):
+                  if tag in VOID: return
+                  if tag in self.stack:
+                      while self.stack and self.stack.pop() != tag: pass
+                  else:
+                      errors.append(f"{self.path}: stray </{tag}>")
+
+          html_files = []
+          for d, dirs, files in os.walk(ROOT):
+              dirs[:] = [x for x in dirs if x not in (".git", "node_modules")]
+              html_files += [os.path.join(d, f) for f in files if f.endswith(".html")]
+          if not html_files:
+              sys.exit("No HTML files found")
+
+          pages = {}
+          for p in html_files:
+              parser = P(os.path.relpath(p, ROOT))
+              with open(p, encoding="utf-8") as fh:
+                  parser.feed(fh.read())
+              parser.close()
+              if parser.stack:
+                  errors.append(f"{parser.path}: unclosed tags {parser.stack}")
+              pages[os.path.normpath(p)] = parser
+
+          for p, parser in pages.items():
+              base = os.path.dirname(p)
+              for ref in parser.refs:
+                  if re.match(r"^(https?:|mailto:|tel:|data:|javascript:|//)", ref): continue
+                  target, _, frag = ref.partition("#")
+                  target = target.split("?")[0]
+                  if target == "":
+                      dest = p
+                  elif target.startswith("/"):
+                      dest = os.path.normpath(os.path.join(ROOT, target.lstrip("/")))
+                  else:
+                      dest = os.path.normpath(os.path.join(base, target))
+                  if os.path.isdir(dest): dest = os.path.join(dest, "index.html")
+                  if not os.path.exists(dest):
+                      errors.append(f"{parser.path}: missing local target {ref}")
+                      continue
+                  if frag and dest in pages and frag not in pages[dest].ids:
+                      errors.append(f"{parser.path}: missing anchor #{frag} in {os.path.relpath(dest, ROOT)}")
+              print(f"ok html {parser.path} ({len(parser.refs)} refs)")
+
+          for d, dirs, files in os.walk(ROOT):
+              dirs[:] = [x for x in dirs if x not in (".git", "node_modules")]
+              for f in files:
+                  if f.endswith(".css"):
+                      fp = os.path.join(d, f)
+                      css = open(fp, encoding="utf-8").read()
+                      css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+                      if css.count("{") != css.count("}"):
+                          errors.append(f"{f}: unbalanced CSS braces")
+                      else:
+                          print(f"ok css {os.path.relpath(fp, ROOT)}")
+
+          if errors:
+              print("\n".join("ERROR " + e for e in errors)); sys.exit(1)
+          print(f"Static site check passed: {len(pages)} HTML page(s)")
+          PY
+
+      - name: Check referenced build assets exist
+        run: |
+          test -s assets/index-ByIIr8K7.js && test -s assets/index-BNHDGnb0.css && echo "ok bundled assets"
+
+      - name: Fail if secret-like files are tracked
+        run: |
+          if git ls-files | grep -E '(^|/)\.env($|\.)' | grep -v '\.env\.example$'; then
+            echo "A .env file is tracked"; exit 1
+          fi
+          if git ls-files | grep -E '\.(pem|key|p12|sqlite3|db)$'; then
+            echo "A key or database file is tracked"; exit 1
+          fi
+          echo "No secret-like files tracked"
+
+      - name: Scan tracked files for credential patterns
+        run: |
+          if git grep -nIE '(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----)' -- . ':!tests/*' ':!**/tests/*'; then
+            echo "Possible credential found"; exit 1
+          fi
+          echo "No credential patterns found"
